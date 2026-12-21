@@ -404,17 +404,19 @@ def tenant_relative_path(url: str) -> str:
 
 
 class WorkdayClient:
-    def __init__(self, session: Session, initial_step: str = ""):
+    def __init__(self, session: Session, initial_step: str = "", report=None):
         import httpx  # deferred: keeps the parsing functions above dependency-free
 
         self.session = session
         self.initial_step = initial_step or session.navigator_initial_step
+        self.report = report
         self._httpx = httpx
         self._client = httpx.Client(
             base_url=session.base_url,
             timeout=httpx.Timeout(30.0),
             follow_redirects=False,
             headers=self._default_headers(),
+            event_hooks={"request": [self._report_request]} if report else None,
         )
         self._worker_id: str | None = None
 
@@ -435,6 +437,15 @@ class WorkdayClient:
         if self.session.workday_client:
             headers["X-Workday-Client"] = self.session.workday_client
         return headers
+
+    def _report_request(self, request) -> None:
+        """Name each request before it goes out; httpcore's trace extension then reports the address a new connection reaches."""
+        self.report(f"{request.method} {request.url}")
+        request.extensions["trace"] = self._report_connection
+
+    def _report_connection(self, event: str, info: dict) -> None:
+        if event == "connection.connect_tcp.complete":
+            self.report(f"connected to {info['return_value'].get_extra_info('server_addr')[0]}")
 
     def _request(self, method: str, path: str, **kwargs):
         try:
@@ -792,7 +803,8 @@ def command_auth(args: argparse.Namespace) -> int:
         if sys.stdin.isatty():
             print("Paste the browser 'Copy as cURL' for any Workday request, then Ctrl-D:", file=sys.stderr)
         session = session_from_curl(sys.stdin.read())
-    with WorkdayClient(session) as client:
+    # Discovery makes several calls in a row; naming each shows what the wait is spent on.
+    with WorkdayClient(session, report=lambda message: print(message, file=sys.stderr)) as client:
         client.enrich()  # fills token/client version and proves the session is live
         worker = client.worker_id
         session.navigator_initial_step, session.root_organization_id = client.discover_tenant_ids()
